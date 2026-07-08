@@ -682,7 +682,7 @@ void loop() {
     switch (phase) {
         case PHASE_PAD:
             if (net_accel > BOOST_THRESH)   phase = PHASE_BOOST;
-            break;
+            break; 
         case PHASE_BOOST:
             if (net_accel < COAST_THRESH)   phase = PHASE_COAST;
             break;
