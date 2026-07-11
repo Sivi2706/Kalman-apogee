@@ -1,3 +1,6 @@
+
+
+
 // ============================================================================
 //  kalman_apogee.cpp
 //  Apogee detection using decoupled dual Kalman filter
@@ -32,6 +35,7 @@
 #include <SD.h>
 #include <SPI.h>
 #include <Adafruit_BMP280.h>
+#include <EEPROM.h>
 
 // ── BMI160 via I2C direct register access ───────────────────────────────────
 // Default I2C address:
@@ -61,6 +65,42 @@
 static const unsigned long SERIAL_TELEM_MS = 250;   // live telemetry interval
 static const unsigned long SERIAL_SD_MS    = 1000;  // SD status interval
 static const unsigned long SERIAL_CAL_MS   = 250;   // calibration progress interval
+
+// ── EEPROM flight-state event log ───────────────────────────────────────────
+// ESP32 EEPROM is flash-backed. To reduce flash wear, records are written only
+// for significant events (boot/ready, phase changes and apogee), not every loop.
+static const size_t   EEPROM_BYTES        = 4096;
+static const uint32_t EEPROM_LOG_MAGIC    = 0x46535445UL; // ASCII "FSTE"
+static const uint16_t EEPROM_LOG_VERSION  = 1;
+static const uint16_t EEPROM_MAX_RECORDS  = 50;
+
+#pragma pack(push, 1)
+struct EepromLogHeader {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t record_size;
+    uint16_t max_records;
+    uint16_t write_index;
+    uint16_t count;
+    uint16_t reserved;
+};
+
+struct EepromFlightRecord {
+    uint32_t time_ms;
+    float    altitude_m;
+    uint8_t  flight_state;
+    char     action[24];
+    char     flight_file[32];
+    uint8_t  checksum;
+};
+#pragma pack(pop)
+
+static_assert(sizeof(EepromLogHeader) +
+              EEPROM_MAX_RECORDS * sizeof(EepromFlightRecord) <= EEPROM_BYTES,
+              "EEPROM log exceeds configured EEPROM size");
+
+EepromLogHeader eeprom_header;
+bool eeprom_ready = false;
 
 
 // ── Rocket axial accelerometer selection ─────────────────────────────────────
@@ -122,6 +162,154 @@ const char* phase_name(FlightPhase p) {
         case PHASE_COAST:   return "COAST";
         case PHASE_DESCENT: return "DESCENT";
         default:            return "UNKNOWN";
+    }
+}
+
+
+// The SD filename is defined in the global-state section below.
+extern char filename[32];
+
+// ── EEPROM flight-state log helpers ────────────────────────────────────────
+size_t eeprom_record_address(uint16_t index) {
+    return sizeof(EepromLogHeader) + (size_t)index * sizeof(EepromFlightRecord);
+}
+
+uint8_t eeprom_record_checksum(const EepromFlightRecord &record) {
+    const uint8_t *bytes = reinterpret_cast<const uint8_t *>(&record);
+    uint8_t checksum = 0xA5;
+    for (size_t i = 0; i < sizeof(EepromFlightRecord) - 1; i++) {
+        checksum ^= bytes[i];
+        checksum = (uint8_t)((checksum << 1) | (checksum >> 7));
+    }
+    return checksum;
+}
+
+bool eeprom_header_valid(const EepromLogHeader &header) {
+    return header.magic == EEPROM_LOG_MAGIC &&
+           header.version == EEPROM_LOG_VERSION &&
+           header.record_size == sizeof(EepromFlightRecord) &&
+           header.max_records == EEPROM_MAX_RECORDS &&
+           header.write_index < EEPROM_MAX_RECORDS &&
+           header.count <= EEPROM_MAX_RECORDS;
+}
+
+void eeprom_write_header() {
+    EEPROM.put(0, eeprom_header);
+}
+
+void eeprom_reset_log() {
+    memset(&eeprom_header, 0, sizeof(eeprom_header));
+    eeprom_header.magic       = EEPROM_LOG_MAGIC;
+    eeprom_header.version     = EEPROM_LOG_VERSION;
+    eeprom_header.record_size = sizeof(EepromFlightRecord);
+    eeprom_header.max_records = EEPROM_MAX_RECORDS;
+    eeprom_header.write_index = 0;
+    eeprom_header.count       = 0;
+    eeprom_write_header();
+    EEPROM.commit();
+}
+
+void eeprom_print_history() {
+    Serial.println();
+    Serial.println("================ EEPROM FLIGHT EVENT HISTORY ================");
+
+    if (eeprom_header.count == 0) {
+        Serial.println("[EEPROM] No stored flight-state events.");
+        Serial.println("==============================================================");
+        Serial.println();
+        return;
+    }
+
+    uint16_t first = (eeprom_header.count == EEPROM_MAX_RECORDS)
+                         ? eeprom_header.write_index
+                         : 0;
+
+    for (uint16_t i = 0; i < eeprom_header.count; i++) {
+        uint16_t index = (first + i) % EEPROM_MAX_RECORDS;
+        EepromFlightRecord record;
+        EEPROM.get(eeprom_record_address(index), record);
+
+        if (record.checksum != eeprom_record_checksum(record)) {
+            Serial.printf("[EEPROM] Record %u is invalid (checksum mismatch).\n", i + 1);
+            continue;
+        }
+
+        const char *state_text = (record.flight_state <= (uint8_t)PHASE_DESCENT)
+                                     ? phase_name((FlightPhase)record.flight_state)
+                                     : "UNKNOWN";
+
+        Serial.printf(
+            "[EEPROM] #%02u | file=%s | time=%lu ms (%.3f s) | altitude=%.2f m | state=%s | action=%s\n",
+            i + 1,
+            record.flight_file[0] ? record.flight_file : "UNKNOWN",
+            (unsigned long)record.time_ms,
+            record.time_ms / 1000.0f,
+            record.altitude_m,
+            state_text,
+            record.action[0] ? record.action : "UNSPECIFIED"
+        );
+    }
+
+    Serial.println("==============================================================");
+    Serial.println();
+}
+
+void eeprom_init_and_print_history() {
+    Serial.printf("[EEPROM] Initialising %u-byte flash-backed EEPROM... ",
+                  (unsigned int)EEPROM_BYTES);
+
+    if (!EEPROM.begin(EEPROM_BYTES)) {
+        Serial.println("FAILED");
+        eeprom_ready = false;
+        return;
+    }
+
+    EEPROM.get(0, eeprom_header);
+    if (!eeprom_header_valid(eeprom_header)) {
+        Serial.println("no valid log found; creating a new log.");
+        eeprom_reset_log();
+    } else {
+        Serial.printf("OK (%u stored event%s).\n",
+                      eeprom_header.count,
+                      eeprom_header.count == 1 ? "" : "s");
+    }
+
+    eeprom_ready = true;
+}
+
+void eeprom_store_flight_event(unsigned long time_ms, float altitude_m,
+                               FlightPhase state, const char *action) {
+    if (!eeprom_ready) {
+        Serial.println("[EEPROM] Event not saved because EEPROM is unavailable.");
+        return;
+    }
+
+    EepromFlightRecord record;
+    memset(&record, 0, sizeof(record));
+    record.time_ms      = time_ms;
+    record.altitude_m   = altitude_m;
+    record.flight_state = (uint8_t)state;
+    snprintf(record.action, sizeof(record.action), "%s", action ? action : "STATE EVENT");
+    snprintf(record.flight_file, sizeof(record.flight_file), "%s",
+             filename[0] ? filename : "NO_FILE");
+    record.checksum = eeprom_record_checksum(record);
+
+    uint16_t slot = eeprom_header.write_index;
+    EEPROM.put(eeprom_record_address(slot), record);
+
+    eeprom_header.write_index = (slot + 1) % EEPROM_MAX_RECORDS;
+    if (eeprom_header.count < EEPROM_MAX_RECORDS) {
+        eeprom_header.count++;
+    }
+    eeprom_write_header();
+
+    if (EEPROM.commit()) {
+        Serial.printf(
+            "[EEPROM] SAVED | file=%s | time=%lu ms | altitude=%.2f m | state=%s | action=%s\n",
+            record.flight_file, time_ms, altitude_m, phase_name(state), record.action
+        );
+    } else {
+        Serial.println("[EEPROM] ERROR: commit failed; event may not be persistent.");
     }
 }
 
@@ -544,6 +732,9 @@ void setup() {
     delay(500);
     serial_banner();
 
+    // Display events retained from earlier flight tests before sensor startup.
+    eeprom_init_and_print_history();
+
     Serial.println("[BOOT] Initialising I2C bus...");
 
     // I2C
@@ -597,6 +788,12 @@ void setup() {
     }
     write_csv_header();
     Serial.printf("[SD] Logging to: %s\n", filename);
+
+    // Store the new test file association and initial PAD state.
+    eeprom_store_flight_event(0, 0.0f, PHASE_PAD, "INITIALISED / PAD");
+
+    // Display the complete retained history, including this boot and filename.
+    eeprom_print_history();
 
     // Calibration: sample ground pressure and accel bias for PRE_LAUNCH_S
     Serial.printf("[CAL] Calibrating for %.1f s. Keep rocket still and vertical...\n", PRE_LAUNCH_S);
@@ -694,6 +891,11 @@ void loop() {
     }
     if (phase != prev_phase) {
         serial_phase_change(prev_phase, phase, t_ms, xA_h, xA_v, net_accel);
+
+        char action[24];
+        snprintf(action, sizeof(action), "%s -> %s",
+                 phase_name(prev_phase), phase_name(phase));
+        eeprom_store_flight_event(t_ms, xA_h, phase, action);
     }
 
     // ── Q_A selection ────────────────────────────────────────────────────────
@@ -749,6 +951,9 @@ void loop() {
                 Serial.printf("\n*** APOGEE DETECTED: %.2f m at %.3f s | phase=%s | confirm=%d samples | rows=%lu ***\n",
                               apogee_h_m, apogee_t_ms / 1000.0f, phase_name(phase),
                               APOGEE_CONFIRM, samples_logged);
+                eeprom_store_flight_event(apogee_t_ms, apogee_h_m,
+                                          PHASE_DESCENT,
+                                          "APOGEE -> DESCENT");
             }
         } else {
             neg_vel_count = 0;
