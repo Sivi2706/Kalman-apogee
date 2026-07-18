@@ -209,16 +209,14 @@ void eeprom_reset_log() {
     EEPROM.commit();
 }
 
-void eeprom_print_history() {
-    Serial.println();
-    Serial.println("================ EEPROM FLIGHT EVENT HISTORY ================");
-
-    if (eeprom_header.count == 0) {
-        Serial.println("[EEPROM] No stored flight-state events.");
-        Serial.println("==============================================================");
-        Serial.println();
-        return;
+uint16_t eeprom_count_unique_flights() {
+    if (!eeprom_ready || eeprom_header.count == 0) {
+        return 0;
     }
+
+    char known_files[EEPROM_MAX_RECORDS][32];
+    memset(known_files, 0, sizeof(known_files));
+    uint16_t unique_count = 0;
 
     uint16_t first = (eeprom_header.count == EEPROM_MAX_RECORDS)
                          ? eeprom_header.write_index
@@ -230,16 +228,76 @@ void eeprom_print_history() {
         EEPROM.get(eeprom_record_address(index), record);
 
         if (record.checksum != eeprom_record_checksum(record)) {
-            Serial.printf("[EEPROM] Record %u is invalid (checksum mismatch).\n", i + 1);
             continue;
         }
 
-        const char *state_text = (record.flight_state <= (uint8_t)PHASE_DESCENT)
-                                     ? phase_name((FlightPhase)record.flight_state)
-                                     : "UNKNOWN";
+        bool already_found = false;
+        for (uint16_t j = 0; j < unique_count; j++) {
+            if (strncmp(known_files[j], record.flight_file,
+                        sizeof(known_files[j])) == 0) {
+                already_found = true;
+                break;
+            }
+        }
+
+        if (!already_found && unique_count < EEPROM_MAX_RECORDS) {
+            snprintf(known_files[unique_count],
+                     sizeof(known_files[unique_count]),
+                     "%s", record.flight_file);
+            unique_count++;
+        }
+    }
+
+    return unique_count;
+}
+
+void eeprom_print_history() {
+    Serial.println();
+    Serial.println("================ EEPROM FLIGHT STATE EVENTS =================");
+
+    if (!eeprom_ready) {
+        Serial.println("[EEPROM] EEPROM is unavailable.");
+        Serial.println("==============================================================");
+        Serial.println();
+        return;
+    }
+
+    if (eeprom_header.count == 0) {
+        Serial.println("[EEPROM] No stored flight-state events.");
+        Serial.println("==============================================================");
+        Serial.println();
+        return;
+    }
+
+    Serial.printf("[EEPROM] Stored events: %u / %u | Unique flight files: %u\n",
+                  eeprom_header.count,
+                  EEPROM_MAX_RECORDS,
+                  eeprom_count_unique_flights());
+    Serial.println("[EEPROM] Note: one flight file can contain several state events.");
+    Serial.println();
+
+    uint16_t first = (eeprom_header.count == EEPROM_MAX_RECORDS)
+                         ? eeprom_header.write_index
+                         : 0;
+
+    for (uint16_t i = 0; i < eeprom_header.count; i++) {
+        uint16_t index = (first + i) % EEPROM_MAX_RECORDS;
+        EepromFlightRecord record;
+        EEPROM.get(eeprom_record_address(index), record);
+
+        if (record.checksum != eeprom_record_checksum(record)) {
+            Serial.printf("[EVENT %02u] INVALID RECORD: checksum mismatch\n", i + 1);
+            continue;
+        }
+
+        const char *state_text =
+            (record.flight_state <= (uint8_t)PHASE_DESCENT)
+                ? phase_name((FlightPhase)record.flight_state)
+                : "UNKNOWN";
 
         Serial.printf(
-            "[EEPROM] #%02u | file=%s | time=%lu ms (%.3f s) | altitude=%.2f m | state=%s | action=%s\n",
+            "[EVENT %02u] flight_file=%s | time=%lu ms (%.3f s) | "
+            "altitude=%.2f m | state=%s | action=%s\n",
             i + 1,
             record.flight_file[0] ? record.flight_file : "UNKNOWN",
             (unsigned long)record.time_ms,
