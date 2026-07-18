@@ -64,6 +64,24 @@ While the Kalman Apogee Detector is a robust prototype, it contains inherent des
 | **SD MOSI** | GPIO 23 | SPI |
 | **SD CS** | GPIO 13 | Chip Select |
 
+## Configuration & Thresholds
+
+The Kalman Apogee Detector is tuned using several constants defined in `src/main.cpp`. These values balance sensor noise against responsiveness.
+
+| Parameter | Default Value | Description |
+| :--- | :--- | :--- |
+| `BOOST_THRESH` | 15.0 m/s² | Net axial acceleration required to trigger BOOST phase. |
+| `COAST_THRESH` | 3.0 m/s² | Net axial acceleration threshold for COAST transition. |
+| `DESCENT_THRESH` | -2.0 m/s | Vertical velocity threshold for DESCENT transition. |
+| `MIN_APOGEE_ALT_M` | 20.0 m | Minimum altitude to allow apogee detection (prevents ground noise). |
+| `MIN_APOGEE_TIME_S` | 1.0 s | Minimum time in COAST before apogee can be triggered. |
+| `APOGEE_CONFIRM` | 10 samples | Number of consecutive negative velocity samples required for apogee lock. |
+| `MACH_DESENSE` | 0.8 | Mach threshold to disable baro updates (prevents pressure errors). |
+| `BARO_SIGMA_M` | 2.0 m | Barometer measurement noise standard deviation. |
+| `ACCEL_SIGMA` | 0.5 m/s² | Accelerometer measurement noise standard deviation. |
+
+*Note: The Kalman process noise constants (`Q_A_PAD`, `Q_A_BOOST`, etc.) are also defined in `src/main.cpp` and can be adjusted if your airframe has significantly higher or lower vibration profiles.*
+
 ---
 
 ## Deployment & Operational Guide
