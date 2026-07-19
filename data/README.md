@@ -10,8 +10,6 @@ data/
   conditions.json               ← Toggle conditions on/off
   generate_failure_data.py      ← Generator script
   README.md                     ← This file
-  _gen_test_baseline.py         ← [Dev] Generates a synthetic baseline.csv for testing
-  _run_tests.py                 ← [Dev] Runs 4 automated test cases
 ```
 
 ## CSV Column Format
@@ -98,13 +96,3 @@ python3 data/generate_failure_data.py
 ## Future Development
 
 - **Visualizer**: A companion script to plot generated CSVs (net_accel, altitude, attitude) for manual validation of each failure mode.
-- **Batch mode**: Generate all 2¹⁰−1 non-empty condition combinations.
-- **Kalman pass-through**: Pipe generated CSV through a Python Kalman filter to auto-detect phase/apogee and compare against expected.
-
-## Testing
-
-```bash
-python3 data/_run_tests.py
-```
-
-Runs 4 test configurations, prints pass/fail for each, and resets `conditions.json` to normal-only.
