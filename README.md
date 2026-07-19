@@ -2,6 +2,19 @@
 
 A sophisticated, ESP32-based flight computer designed for amateur rocketry. This system utilizes a **decoupled dual Kalman filter** architecture to fuse barometric altitude data and inertial acceleration data, providing high-precision apogee detection even in noisy environments.
 
+## Project Structure
+
+```
+├── src/main.cpp              # Flight firmware (dual Kalman filter)
+├── src/Hand_Test_Ver.cpp     # Hand-test variant with lowered thresholds
+├── include/                  # User header files
+├── lib/                      # External library stubs
+├── test/                     # Unit test stubs
+├── data/                     # Flight data CSVs
+├── platformio.ini            # Build configuration
+└── README.md                 # This file
+```
+
 ## How It Works: The "Sensor Fusion Brain"
 
 The goal of this computer is to know exactly where the rocket is in the sky, even though sensors are inherently noisy. 
@@ -12,6 +25,9 @@ A barometer (altitude) is accurate over long periods but slow to respond, while 
 
 1. **Prediction (The Predictor)**: Using the accelerometer, we constantly calculate the rocket's current acceleration. Based on the laws of physics ($d = \frac{1}{2}at^2$), we *guess* where the rocket should be in the next millisecond.
 2. **Correction (The Corrector)**: The barometer sends back the "real" altitude. If our physics-based guess was slightly off (due to vibration or noise), the Kalman filter automatically adjusts our position to match the barometer.
+3. **Zero-Velocity Update (ZUPT)**: While on the pad, the system actively constrains velocity to zero, preventing low-frequency drift before launch.
+
+The barometer reading is also passed through a **3-sample causal moving average** to reduce pressure sensor noise before entering the correction step.
 
 ```mermaid
 graph TD
@@ -39,13 +55,17 @@ stateDiagram-v2
     DESCENT --> [*]: Recovery
 ```
 
+### EEPROM Flight Event Log
+
+The system records flight-state events (phase changes, apogee detection) to flash-backed EEPROM (4096 bytes). Each event includes a timestamp, altitude, flight phase, action description, and associated SD filename with a CRC checksum for integrity. Events survive power cycles — the log is printed to serial on boot for pre-flight review.
+
 ---
 
 ## Known Limitations and System Flaws
 
 While the Kalman Apogee Detector is a robust prototype, it contains inherent design flaws that hobbyists must understand:
 
-*   **The "Inertial Drift" Vulnerability**: During high-velocity flight, we disable barometric updates to avoid pressure-induced errors. This creates a "blind spot" where the system relies entirely on inertial sensors. If your accelerometer calibration is slightly off, the height estimate **will drift** during this phase. 
+*   **The "Inertial Drift" Vulnerability**: During high-velocity flight, we disable barometric updates to avoid pressure-induced errors. This occurs when the estimated Mach exceeds 0.8 **or** when vertical velocity exceeds 272 m/s. This creates a "blind spot" where the system relies entirely on inertial sensors. If your accelerometer calibration is slightly off, the height estimate **will drift** during this phase. 
 *   **Vibration-Induced Noise**: The filter's "process noise" constants are static. If your rocket’s structural vibrations differ from our test airframes, the filter may over-rely on noisy accelerometer data, causing erroneous apogee detection. We recommend rigid, central-axis mounting to mitigate this.
 *   **Non-Deterministic Timing**: The system relies on precise 100Hz loop timing. We use buffer management to mitigate SD card latency, but if you add custom, blocking code (like heavy logging or slow sensor reads) to the `loop()`, you *will* cause timing jitter. This jitter directly introduces error into the Kalman filter's integration math, leading to inaccurate altitude calculations.
 
@@ -79,10 +99,34 @@ The Kalman Apogee Detector is tuned using several constants defined in `src/main
 | `MACH_DESENSE` | 0.8 | Mach threshold to disable baro updates (prevents pressure errors). |
 | `BARO_SIGMA_M` | 2.0 m | Barometer measurement noise standard deviation. |
 | `ACCEL_SIGMA` | 0.5 m/s² | Accelerometer measurement noise standard deviation. |
-
-*Note: The Kalman process noise constants (`Q_A_PAD`, `Q_A_BOOST`, etc.) are also defined in `src/main.cpp` and can be adjusted if your airframe has significantly higher or lower vibration profiles.*
+| `Q_H_SIGMA` | 0.3 | Height process noise standard deviation. |
+| `Q_V_SIGMA` | 1.5 | Velocity process noise standard deviation. |
+| `Q_A_PAD` | 0.5 m/s² | Acceleration process noise on pad. |
+| `Q_A_BOOST` | 8.0 m/s² | Acceleration process noise during boost (high vibration). |
+| `Q_A_COAST` | 1.5 m/s² | Acceleration process noise during coast. |
+| `Q_A_DESCENT` | 1.0 m/s² | Acceleration process noise during descent. |
+| `ADAPT_K_BOOST` | 0.08 | Adaptive baro noise scaling factor (boost). |
+| `ADAPT_K_DEF` | 0.03 | Adaptive baro noise scaling factor (other phases). |
+| `INNOV_GATE` | 4.0 σ | Baro innovation rejection gate (rejects outliers). |
+| `V_DESENSE_MS` | 272.0 m/s | Velocity threshold to disable baro updates. |
+| `BARO_MAX_ALT` | 30000.0 m | Maximum altitude for baro updates. |
+| `ZUPT_NET` | 1.0 m/s² | Net acceleration threshold to activate ZUPT. |
+| `ZUPT_ALT` | 1.5 m | Altitude threshold for ZUPT activation. |
+| `P_H_FLOOR` | 0.01 | Height covariance floor. |
+| `P_V_FLOOR` | 0.01 | Velocity covariance floor. |
+| `P_A_FLOOR` | 0.05 | Acceleration covariance floor. |
+| `BARO_SMOOTH_W` | 3 | Baro smoothing ring buffer size. |
+| `PRE_LAUNCH_S` | 1.0 s | Calibration sampling window.
 
 ---
+
+## Dependencies
+
+The project uses PlatformIO's `lib_deps` for automatic dependency management:
+- **Adafruit BMP280 Library** (^2.6.8)
+- **Adafruit Unified Sensor** (^1.1.14)
+
+The BMI160 accelerometer/gyroscope is accessed via direct I2C register reads (no library required). `Wire`, `SPI`, and `SD` are part of the ESP32 Arduino core framework.
 
 ## Deployment & Operational Guide
 
@@ -92,8 +136,13 @@ The system uses `platformio.ini` for build-time configuration. If your flight co
 *   `AXIAL_AXIS`: 0 (X), 1 (Y), or 2 (Z).
 *   `AXIAL_SIGN`: +1.0f or -1.0f (depending on which way the axis points relative to the nosecone).
 
-### 2. Pre-Flight "Hand Test"
-Always perform a "Hand Test" before flight:
+### 2. Hand Test Mode
+
+A dedicated **hand-test variant** is available at `src/Hand_Test_Ver.cpp`. To use it, swap the source file in `platformio.ini` (comment `main.cpp` and uncomment `Hand_Test_Ver.cpp`). It uses deliberately lowered thresholds (`BOOST_THRESH = 2.5 m/s²`, `COAST_THRESH = 0.5 m/s²`, `APOGEE_CONFIRM = 5` samples, `MIN_APOGEE_ALT_M = 0.03 m`) so the full PAD→BOOST→COAST→APOGEE sequence can be triggered by hand motion for bench testing.
+
+**Do not use the hand-test variant for actual rocket flight** — thresholds are intentionally too sensitive.
+
+Always perform a physical Hand Test before flight:
 1. Connect the ESP32 to your computer via USB.
 2. Open the Serial Monitor (115200 baud).
 3. Move the rocket vertically; verify that the `axial` acceleration reading behaves as expected.
