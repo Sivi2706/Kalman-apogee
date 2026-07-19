@@ -1,0 +1,58 @@
+{
+  "conditions": {
+    "1": {
+      "name": "normal_flight",
+      "desc": "Reference baseline \u2014 smooth acceleration, vertical trajectory, clean burnout",
+      "active": true
+    },
+    "2": {
+      "name": "chuffing",
+      "desc": "Intermittent ignition spikes before full burn \u2014 multiple accel peaks then full thrust",
+      "active": false
+    },
+    "3": {
+      "name": "low_thrust",
+      "desc": "Motor underperforms \u2014 lower but smooth acceleration throughout boost",
+      "active": false
+    },
+    "4": {
+      "name": "thrust_imbalance",
+      "desc": "Asymmetric thrust \u2014 normal accel magnitude but increasing rotation and lateral force",
+      "active": false
+    },
+    "5": {
+      "name": "sudden_thrust_loss",
+      "desc": "Abrupt acceleration drop to ~0 mid-boost \u2014 propellant crack or nozzle failure",
+      "active": false
+    },
+    "6": {
+      "name": "vert_to_horiz",
+      "desc": "Altitude stops increasing, large angle change \u2014 rocket tips over at burnout",
+      "active": false
+    },
+    "7": {
+      "name": "excessive_roll",
+      "desc": "High rotation rate (gyro Z) with periodic lateral vibration pattern",
+      "active": false
+    },
+    "8": {
+      "name": "aero_oscillation",
+      "desc": "Rapid small fluctuations on axial and lateral accel during max-velocity (flutter/coning)",
+      "active": false
+    },
+    "9": {
+      "name": "structural_failure",
+      "desc": "Sudden step-change in lateral accel \u2014 fin/body/mount breaks mid-flight",
+      "active": false
+    },
+    "10": {
+      "name": "sensor_failure",
+      "desc": "Random freeze, zero-drop, saturation, or reset-gap in sensor readings mid-flight",
+      "active": false
+    }
+  },
+  "settings": {
+    "baseline": "baseline.csv",
+    "output_dir": "."
+  }
+}
