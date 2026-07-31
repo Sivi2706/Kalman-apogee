@@ -22,9 +22,9 @@ tools/
 
 lib/kalman_core/
   kalman_core.h                 ← Hardware-independent Kalman core (API)
-  kalman_core.cpp               ← Filter/phase/apogee logic (shared with firmware)
+  kalman_core.cpp               ← Filter/phase/apogee logic (used by simulator)
 
-src/main.cpp                    ← Firmware — calls the same kalman_core
+src/main.cpp                    ← Firmware — inline filter logic (source of truth for tuning)
 ```
 
 ## CSV Column Format
@@ -102,15 +102,15 @@ The simulator (`tools/run_sim.py` → `tools/kf_sim.cpp` → `lib/kalman_core`) 
 
 > **If this flight data was logged by the real firmware, what would the Kalman filter do?**
 
-It runs the **exact same C++ filter logic** that `src/main.cpp` runs on the ESP32, fed one CSV row per 10 ms step, and records the filter's observed state at every timestamp.
+It runs the **same filter logic** that `src/main.cpp` runs on the ESP32, fed one CSV row per 10 ms step, and records the filter's observed state at every timestamp.
 
-## Why a shared core?
+## Why a separate core?
 
-`src/main.cpp` contains hardware calls (`bmp.readPressure()`, `bmi160_read()`, SD/EEPROM/Serial). The flight logic itself is pure math and was extracted verbatim into `lib/kalman_core/kalman_core.cpp`:
+`src/main.cpp` contains hardware calls (`bmp.readPressure()`, `bmi160_read()`, SD/EEPROM/Serial) alongside the inline filter logic. For the simulator, that logic was extracted verbatim into `lib/kalman_core/kalman_core.cpp`:
 
-- Both the firmware (`src/main.cpp`) and the simulator (`tools/kf_sim.cpp`) link the **same** `kalman_core`.
-- `main.cpp` reads real sensors → calls `kalman_core::step()`; the simulator reads a CSV row → calls `kalman_core::step()`.
-- A change to the filter logic in one place changes both — the sim can never drift from the firmware.
+- The simulator (`tools/kf_sim.cpp`) links `kalman_core`; the firmware keeps its own inline copy in `src/main.cpp`.
+- `main.cpp` reads real sensors → runs the filter inline; the simulator reads a CSV row → calls `kalman_core::step()`.
+- The core was extracted so the sim mirrors the firmware exactly — keep the two in sync when tuning filter logic.
 
 ## What is injected vs. recomputed
 

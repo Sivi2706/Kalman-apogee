@@ -6,9 +6,9 @@ A sophisticated, ESP32-based flight computer designed for amateur rocketry. This
 
 ```
 ├── src/main.cpp              # Flight firmware (dual Kalman filter)
-├── src/Hand_Test_Ver.cpp     # Legacy hand-test reference (fully commented out; superseded by -e handtest)
+├── src/Hand_Test_Ver.cpp     # Legacy hand-test variant (fully commented out)
 ├── include/                  # User header files
-├── lib/kalman_core/          # Hardware-independent Kalman core (shared with simulator)
+├── lib/kalman_core/          # Hardware-independent Kalman core (used by simulator)
 ├── test/                     # Unit test stubs
 ├── data/                     # Flight data CSVs + failure generator
 │   ├── generate_failure_data.py  # Failure-condition data generator
@@ -117,7 +117,7 @@ While the Kalman Apogee Detector is a robust prototype, it contains inherent des
 
 ## Configuration & Thresholds
 
-The Kalman Apogee Detector is tuned using several constants defined in `lib/kalman_core/kalman_core.h` — the same header is shared by the firmware (`src/main.cpp`) and the native simulator (`tools/kf_sim.cpp`), so a tuning change in one place affects both.
+The Kalman Apogee Detector is tuned using several constants defined in `src/main.cpp` (used by the ESP32 firmware). The native simulator (`tools/kf_sim.cpp`) keeps its own copy in `lib/kalman_core/kalman_core.h`, so a tuning change in the firmware should be mirrored there to keep sim output representative.
 
 | Parameter | Default Value | Description |
 | :--- | :--- | :--- |
@@ -169,16 +169,13 @@ The system uses `platformio.ini` for build-time configuration. If your flight co
 
 ### 2. Hand Test Mode
 
-A dedicated **hand-test build** is available as the `handtest` PlatformIO env. It compiles the **same** `src/main.cpp` but defines `HAND_TEST_MODE`, which swaps in deliberately lowered thresholds in `lib/kalman_core/kalman_core.h` (`BOOST_THRESH = 2.5 m/s²`, `COAST_THRESH = 0.5 m/s²`, `APOGEE_CONFIRM = 5` samples, `MIN_APOGEE_ALT_M = 0.03 m`) so the full PAD→BOOST→COAST→APOGEE sequence can be triggered by hand motion for bench testing.
+A **hand-test variant** is available at `src/Hand_Test_Ver.cpp`, which uses deliberately lowered thresholds so the full PAD→BOOST→COAST→APOGEE sequence can be triggered by hand motion for bench testing. To use it, swap the source file in `platformio.ini` (comment `main.cpp` and uncomment `Hand_Test_Ver.cpp`).
 
 ```bash
-pio run -e handtest -t upload    # hand-test build (HAND_TEST_MODE)
 pio run -e esp32dev -t upload    # normal flight build
 ```
 
-`src/Hand_Test_Ver.cpp` is a legacy fully-commented reference copy and is **not** built; the modern equivalent is the `-e handtest` env above. No source file needs editing to switch variants.
-
-**Do not use the hand-test build for actual rocket flight** — thresholds are intentionally too sensitive.
+**Do not use the hand-test variant for actual rocket flight** — thresholds are intentionally too sensitive.
 
 Always perform a physical Hand Test before flight:
 1. Connect the ESP32 to your computer via USB.
