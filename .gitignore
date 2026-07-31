@@ -1,0 +1,9 @@
+# Compiled native simulator binary
+tools/kf_sim
+
+# Simulator outputs (cache + plots)
+data/sim_cache/
+data/plots/
+
+# Python bytecode
+__pycache__/

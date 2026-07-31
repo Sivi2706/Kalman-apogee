@@ -6,11 +6,20 @@ A sophisticated, ESP32-based flight computer designed for amateur rocketry. This
 
 ```
 ├── src/main.cpp              # Flight firmware (dual Kalman filter)
-├── src/Hand_Test_Ver.cpp     # Hand-test variant with lowered thresholds
+├── src/Hand_Test_Ver.cpp     # Legacy hand-test reference (fully commented out; superseded by -e handtest)
 ├── include/                  # User header files
-├── lib/                      # External library stubs
+├── lib/kalman_core/          # Hardware-independent Kalman core (shared with simulator)
 ├── test/                     # Unit test stubs
-├── data/                     # Flight data CSVs
+├── data/                     # Flight data CSVs + failure generator
+│   ├── generate_failure_data.py  # Failure-condition data generator
+│   ├── conditions.json           # Toggle failure conditions on/off
+│   ├── sim_flightdata/           # Generated failure-condition flight data
+│   ├── sim_cache/                # Cached simulator output (gitignored)
+│   └── plots/                    # Rendered sim-vs-src graphs (gitignored)
+├── tools/                    # Native simulator toolchain
+│   ├── kf_sim.cpp            # C++ CSV replay harness (g++ host build)
+│   ├── run_sim.py            # Build + run simulator, render plots
+│   └── plot_sim.py           # Agreement graph renderer (PNG)
 ├── platformio.ini            # Build configuration
 └── README.md                 # This file
 ```
@@ -61,6 +70,28 @@ The system records flight-state events (phase changes, apogee detection) to flas
 
 ---
 
+## Failure-Mode Simulator
+
+A companion toolchain lets you test how the filter reacts to abnormal flight conditions *before* flying them. `data/generate_failure_data.py` applies synthetic failure modes (chuffing, thrust loss, sensor dropout, excessive roll, …) to a clean baseline flight, and `tools/run_sim.py` replays the resulting telemetry through the **same** `lib/kalman_core` the firmware uses — timestamp by timestamp — to observe the real apogee-detection response.
+
+The simulator is fed only the raw sensor columns (`baro_pres_pa`, `baro_temp_c`, `imu_*`); it recomputes altitude, net acceleration, and the full filter state exactly as the onboard firmware would. Each generated CSV embeds its own KF "truth" columns, which the sim carries through as `src_*` reference values.
+
+```bash
+# 1. Toggle conditions in data/conditions.json, then generate flight data
+python3 data/generate_failure_data.py
+
+# 2. Simulate every condition + render sim-vs-src agreement graphs
+python3 tools/run_sim.py
+#    → data/sim_cache/sim_*.csv, data/plots/sim_*.png
+
+# One-shot: test a single condition (generates it if missing, then sims + plots)
+python3 tools/run_sim.py --cond 5
+```
+
+Each plot overlays the **sim** trace (what the firmware's Kalman core computes) against the **src** trace (the generator's truth columns). Overlapping lines mean agreement; a split — e.g. a premature apogee under a thrust-loss condition — is the failure signature. Full column-by-column detail: `data/README.md`.
+
+---
+
 ## Known Limitations and System Flaws
 
 While the Kalman Apogee Detector is a robust prototype, it contains inherent design flaws that hobbyists must understand:
@@ -86,7 +117,7 @@ While the Kalman Apogee Detector is a robust prototype, it contains inherent des
 
 ## Configuration & Thresholds
 
-The Kalman Apogee Detector is tuned using several constants defined in `src/main.cpp`. These values balance sensor noise against responsiveness.
+The Kalman Apogee Detector is tuned using several constants defined in `lib/kalman_core/kalman_core.h` — the same header is shared by the firmware (`src/main.cpp`) and the native simulator (`tools/kf_sim.cpp`), so a tuning change in one place affects both.
 
 | Parameter | Default Value | Description |
 | :--- | :--- | :--- |
@@ -138,9 +169,16 @@ The system uses `platformio.ini` for build-time configuration. If your flight co
 
 ### 2. Hand Test Mode
 
-A dedicated **hand-test variant** is available at `src/Hand_Test_Ver.cpp`. To use it, swap the source file in `platformio.ini` (comment `main.cpp` and uncomment `Hand_Test_Ver.cpp`). It uses deliberately lowered thresholds (`BOOST_THRESH = 2.5 m/s²`, `COAST_THRESH = 0.5 m/s²`, `APOGEE_CONFIRM = 5` samples, `MIN_APOGEE_ALT_M = 0.03 m`) so the full PAD→BOOST→COAST→APOGEE sequence can be triggered by hand motion for bench testing.
+A dedicated **hand-test build** is available as the `handtest` PlatformIO env. It compiles the **same** `src/main.cpp` but defines `HAND_TEST_MODE`, which swaps in deliberately lowered thresholds in `lib/kalman_core/kalman_core.h` (`BOOST_THRESH = 2.5 m/s²`, `COAST_THRESH = 0.5 m/s²`, `APOGEE_CONFIRM = 5` samples, `MIN_APOGEE_ALT_M = 0.03 m`) so the full PAD→BOOST→COAST→APOGEE sequence can be triggered by hand motion for bench testing.
 
-**Do not use the hand-test variant for actual rocket flight** — thresholds are intentionally too sensitive.
+```bash
+pio run -e handtest -t upload    # hand-test build (HAND_TEST_MODE)
+pio run -e esp32dev -t upload    # normal flight build
+```
+
+`src/Hand_Test_Ver.cpp` is a legacy fully-commented reference copy and is **not** built; the modern equivalent is the `-e handtest` env above. No source file needs editing to switch variants.
+
+**Do not use the hand-test build for actual rocket flight** — thresholds are intentionally too sensitive.
 
 Always perform a physical Hand Test before flight:
 1. Connect the ESP32 to your computer via USB.

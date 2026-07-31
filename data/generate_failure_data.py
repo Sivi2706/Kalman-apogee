@@ -3,8 +3,14 @@
 Generate failure-condition flight data from a baseline CSV.
 Reads baseline.csv and conditions.json, applies active conditions in order,
 writes flightdata_cond_(ids).csv.
+
+Usage:
+    python3 data/generate_failure_data.py                # use conditions.json active flags
+    python3 data/generate_failure_data.py --cond 5       # override: condition 5 only
+    python3 data/generate_failure_data.py --cond 1+5     # override: conditions 1 and 5
 """
 
+import argparse
 import json
 import os
 import sys
@@ -32,6 +38,24 @@ def get_active_conditions(config):
     ids = sorted(int(k) for k, v in config["conditions"].items()
                  if v.get("active"))
     return ids
+
+
+def parse_cond_override(cond_arg, config):
+    """Parse a '--cond' value like '5' or '1+5' into validated condition IDs.
+
+    Returns sorted list of ints, or raises ValueError on unknown IDs.
+    """
+    ids = []
+    for tok in cond_arg.split("+"):
+        tok = tok.strip()
+        if not tok.isdigit():
+            raise ValueError(f"'{tok}' is not a valid condition number")
+        ids.append(int(tok))
+    known = set(int(k) for k in config["conditions"])
+    unknown = [i for i in ids if i not in known]
+    if unknown:
+        raise ValueError(f"unknown condition(s): {unknown} — valid: {sorted(known)}")
+    return sorted(ids)
 
 
 def save_output(df, condition_ids, output_dir):
@@ -353,15 +377,33 @@ CONDITION_MAP = {
 # ── main ─────────────────────────────────────────────────────────────────
 
 def main():
+    parser = argparse.ArgumentParser(
+        description="Generate failure-condition flight data from a baseline CSV.")
+    parser.add_argument("--cond", default=None,
+                        help="override active conditions (e.g. '5' or '1+5'); "
+                             "overrides conditions.json active flags without "
+                             "modifying the file")
+    args = parser.parse_args()
+
     config = load_config()
-    active_ids = get_active_conditions(config)
+
+    if args.cond:
+        try:
+            active_ids = parse_cond_override(args.cond, config)
+        except ValueError as e:
+            print(f"ERROR: {e}", file=sys.stderr)
+            sys.exit(1)
+    else:
+        active_ids = get_active_conditions(config)
+
     settings = config.get("settings", {})
 
     if not active_ids:
-        print("No conditions active. Toggle conditions in conditions.json.")
+        print("No conditions active. Toggle conditions in conditions.json "
+              "or pass --cond <ids>.")
         sys.exit(0)
 
-    baseline_path = os.path.join(HERE, settings.get("baseline", "baseline.csv"))
+    baseline_path = os.path.join(HERE, settings.get("baseline", "baseline_cond.csv"))
     if not os.path.exists(baseline_path):
         print(f"Baseline not found: {baseline_path}")
         sys.exit(1)
@@ -378,7 +420,8 @@ def main():
         print(f"  [{cid}] Applying {name}...")
         df = CONDITION_MAP[cid](df)
 
-    output_dir = os.path.join(HERE, settings.get("output_dir", "."))
+    output_dir = os.path.join(HERE, settings.get("output_dir", "sim_flightdata"))
+    os.makedirs(output_dir, exist_ok=True)
     out_path = save_output(df, active_ids, output_dir)
     print(f"Written {len(df)} rows to {out_path}")
 

@@ -52,7 +52,7 @@
     }
   },
   "settings": {
-    "baseline": "baseline.csv",
-    "output_dir": "."
+    "baseline": "baseline_cond.csv",
+    "output_dir": "sim_flightdata"
   }
 }
