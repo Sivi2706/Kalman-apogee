@@ -1,6 +1,3 @@
-
-
-
 // ============================================================================
 //  kalman_apogee.cpp
 //  Apogee detection using decoupled dual Kalman filter
@@ -11,12 +8,21 @@
 //    BMP280  SDA→GPIO21  SCL→GPIO22  VCC→5V
 //    SD      CLK→GPIO18  MISO→GPIO19  MOSI→GPIO23  CS→GPIO13
 //
-//  SD output (new file each power-on):
+//  Event logging (new SD file each power-on + EEPROM ring buffer):
 //    /flight_NNNN.csv
-//    Columns: time_ms, baro_alt_m, baro_pres_pa, baro_temp_c,
-//             imu_ax, imu_ay, imu_az (m/s^2), imu_gx, imu_gy, imu_gz (deg/s),
-//             kf_h_m, kf_v_ms, kf_a_ms2, phase,
-//             apogee_detected, apogee_h_m, apogee_t_ms
+//    Columns: time_since_arm_ms, time_since_arm_s, altitude_m,
+//             flight_state, event
+//
+//  Sensor data is NOT continuously written to the SD card. Only the following
+//  safety-critical events are committed to both EEPROM and SD:
+//    - avionics armed
+//    - launch detected / BOOST
+//    - each later flight-state transition
+//    - confirmed apogee / DESCENT
+//
+//  EEPROM is written first. The SD file is opened, appended, flushed and closed
+//  for every event, so an SD failure cannot stop the flight-state machine and
+//  cannot erase the EEPROM copy.
 //
 //  Dual-filter Kalman architecture (matches MATLAB v6):
 //    Filter A: [h, v]  updated by BMP280 baro
@@ -63,7 +69,6 @@
 // Open Arduino IDE Serial Monitor / PlatformIO monitor at this baud rate.
 #define SERIAL_BAUD         115200
 static const unsigned long SERIAL_TELEM_MS = 250;   // live telemetry interval
-static const unsigned long SERIAL_SD_MS    = 1000;  // SD status interval
 static const unsigned long SERIAL_CAL_MS   = 250;   // calibration progress interval
 
 // ── EEPROM flight-state event log ───────────────────────────────────────────
@@ -140,7 +145,7 @@ static const float V_DESENSE_MS   = 272.0f;
 static const float BARO_MAX_ALT   = 30000.0f;
 static const float BOOST_THRESH   = 15.0f;
 static const float COAST_THRESH   = 3.0f;
-static const float DESCENT_THRESH = -2.0f;
+static const int   LAUNCH_CONFIRM = 3;       // three consecutive samples at 100 Hz
 static const float ZUPT_NET       = 1.0f;
 static const float ZUPT_ALT       = 1.5f;
 static const float P_H_FLOOR      = 0.01f;
@@ -335,11 +340,11 @@ void eeprom_init_and_print_history() {
     eeprom_ready = true;
 }
 
-void eeprom_store_flight_event(unsigned long time_ms, float altitude_m,
+bool eeprom_store_flight_event(unsigned long time_ms, float altitude_m,
                                FlightPhase state, const char *action) {
     if (!eeprom_ready) {
         Serial.println("[EEPROM] Event not saved because EEPROM is unavailable.");
-        return;
+        return false;
     }
 
     EepromFlightRecord record;
@@ -366,8 +371,10 @@ void eeprom_store_flight_event(unsigned long time_ms, float altitude_m,
             "[EEPROM] SAVED | file=%s | time=%lu ms | altitude=%.2f m | state=%s | action=%s\n",
             record.flight_file, time_ms, altitude_m, phase_name(state), record.action
         );
+        return true;
     } else {
         Serial.println("[EEPROM] ERROR: commit failed; event may not be persistent.");
+        return false;
     }
 }
 
@@ -390,6 +397,7 @@ float ground_alt_m       = 0.0f;
 
 // Phase tracking
 FlightPhase phase      = PHASE_PAD;
+int  launch_confirm_count = 0;
 int  neg_vel_count     = 0;
 bool apogee_detected   = false;
 float apogee_h_m       = 0.0f;
@@ -404,19 +412,18 @@ float accel_sum   = 0.0f;
 int   accel_count = 0;
 bool  bias_ready  = false;
 
-// SD file
-File  logFile;
+// SD event mirror
 char  filename[32];
+bool  sd_ready         = false;
+bool  sd_last_write_ok = false;
+unsigned long sd_events_written = 0;
 
 // Timing
 unsigned long last_us     = 0;
-unsigned long boot_ms     = 0;
+unsigned long arm_ms      = 0;
 
-// Serial/SD activity tracking
+// Serial activity tracking
 unsigned long last_serial_telem_ms = 0;
-unsigned long last_serial_sd_ms    = 0;
-unsigned long samples_logged       = 0;
-bool sd_write_ok                  = true;
 
 // ── BMI160 I2C helpers ────────────────────────────────────────────────────────
 // The active address starts from BMI160_I2C_ADDR but can fall back to the other
@@ -613,7 +620,7 @@ void serial_banner() {
     Serial.println("============================================================");
     Serial.printf("Baud: %lu | Loop target: 100 Hz | Telemetry: every %.2f s\n",
                   (unsigned long)SERIAL_BAUD, SERIAL_TELEM_MS / 1000.0f);
-    Serial.println("CSV is still written to SD. Serial is only for live status.");
+    Serial.println("EEPROM + SD event logging only; continuous SD sensor logging is disabled.");
     Serial.printf("Axial accelerometer = %s%c axis | net_accel = axial - bias - g\n",
                   axial_axis_sign(), axial_axis_letter());
     Serial.println();
@@ -627,22 +634,18 @@ void serial_phase_change(FlightPhase old_phase, FlightPhase new_phase,
 }
 
 void serial_activity(unsigned long t_ms, float baro_alt, float pres_pa, float temp_c,
-                     const BMI160Data &imu, float axial_accel, float net_accel,
-                     float approx_mach, bool baro_ok) {
-    Serial.printf("t=%7.3fs | %-7s | h=%8.2f m | v=%8.2f m/s | aKF=%7.2f | axial=%7.2f | net=%7.2f | baro=%8.2f m | P=%9.2f Pa | T=%5.1f C | Mach~%.2f | SD=%lu | %s%s\n",
+                     float axial_accel, float net_accel, float approx_mach,
+                     bool baro_ok) {
+    const char *sd_status = !sd_ready ? "UNAVAILABLE" :
+                            (sd_last_write_ok ? "OK" : "LAST_WRITE_FAILED");
+    Serial.printf("t=%7.3fs | %-7s | h=%8.2f m | v=%8.2f m/s | aKF=%7.2f | axial=%7.2f | net=%7.2f | baro=%8.2f m | P=%9.2f Pa | T=%5.1f C | Mach~%.2f | SD_EVENTS=%lu(%s) | %s%s\n",
                   t_ms / 1000.0f,
                   phase_name(phase),
                   xA_h, xA_v, xB_a, axial_accel, net_accel,
                   baro_alt, pres_pa, temp_c, approx_mach,
-                  samples_logged,
+                  sd_events_written, sd_status,
                   baro_ok ? "BARO_OK" : "BARO_SKIPPED",
                   apogee_detected ? " | APOGEE_LOCKED" : "");
-}
-
-void serial_sd_status(unsigned long t_ms) {
-    Serial.printf("[SD] %.3f s | file=%s | rows=%lu | last_write=%s\n",
-                  t_ms / 1000.0f, filename, samples_logged,
-                  sd_write_ok ? "OK" : "FAILED");
 }
 
 // ── Pressure → altitude (ISA model) ─────────────────────────────────────────
@@ -659,7 +662,7 @@ float baro_smooth_push(float new_val) {
     return sum / BARO_SMOOTH_W;
 }
 
-// ── SD: find next available filename ─────────────────────────────────────────
+// ── SD event mirror ──────────────────────────────────────────────────────────
 void find_next_filename() {
     for (int n = 1; n <= 9999; n++) {
         snprintf(filename, sizeof(filename), "/flight_%04d.csv", n);
@@ -667,19 +670,92 @@ void find_next_filename() {
     }
 }
 
-// ── Write CSV header ──────────────────────────────────────────────────────────
-void write_csv_header() {
-    logFile.println(
-        "time_ms,"
-        "baro_alt_m,baro_pres_pa,baro_temp_c,"
-        "imu_ax_ms2,imu_ay_ms2,imu_az_ms2,"
-        "imu_gx_dps,imu_gy_dps,imu_gz_dps,"
-        "axial_accel_ms2,net_accel_ms2,"
-        "kf_h_m,kf_v_ms,kf_a_ms2,"
-        "phase,"
-        "apogee_detected,apogee_h_m,apogee_t_ms"
+bool sd_init_event_log() {
+    Serial.print("[BOOT] SD event log init... ");
+    SPI.begin(18, 19, 23, SD_CS_PIN);
+
+    if (!SD.begin(SD_CS_PIN)) {
+        snprintf(filename, sizeof(filename), "NO_SD");
+        sd_ready = false;
+        sd_last_write_ok = false;
+        Serial.println("FAILED; continuing with EEPROM event logging.");
+        return false;
+    }
+
+    find_next_filename();
+    File header_file = SD.open(filename, FILE_WRITE);
+    if (!header_file) {
+        sd_ready = false;
+        sd_last_write_ok = false;
+        Serial.printf("cannot create %s; continuing with EEPROM event logging.\n", filename);
+        return false;
+    }
+
+    size_t bytes_written = header_file.println(
+        "time_since_arm_ms,time_since_arm_s,altitude_m,flight_state,event"
     );
-    logFile.flush();
+    header_file.flush();
+    header_file.close();
+
+    sd_ready = (bytes_written > 0);
+    sd_last_write_ok = sd_ready;
+    if (sd_ready) {
+        Serial.printf("OK; event file=%s (opened only for individual events).\n", filename);
+    } else {
+        Serial.printf("header write failed for %s; continuing with EEPROM event logging.\n", filename);
+    }
+    return sd_ready;
+}
+
+bool sd_store_flight_event(unsigned long time_ms, float altitude_m,
+                           FlightPhase state, const char *action) {
+    if (!sd_ready) {
+        Serial.println("[SD] Event not mirrored because SD is unavailable.");
+        return false;
+    }
+
+    File event_file = SD.open(filename, FILE_APPEND);
+    if (!event_file) {
+        sd_last_write_ok = false;
+        Serial.printf("[SD ERROR] Cannot reopen %s for event append.\n", filename);
+        return false;
+    }
+
+    char line[160];
+    snprintf(line, sizeof(line), "%lu,%.3f,%.3f,%s,%s",
+             time_ms,
+             time_ms / 1000.0f,
+             altitude_m,
+             phase_name(state),
+             action ? action : "STATE EVENT");
+
+    size_t bytes_written = event_file.println(line);
+    event_file.flush();
+    event_file.close();
+
+    sd_last_write_ok = (bytes_written > 0);
+    if (sd_last_write_ok) {
+        sd_events_written++;
+        Serial.printf("[SD] SAVED | file=%s | time=%lu ms | state=%s | event=%s\n",
+                      filename, time_ms, phase_name(state),
+                      action ? action : "STATE EVENT");
+    } else {
+        Serial.printf("[SD ERROR] Event write failed at %lu ms; EEPROM copy remains primary.\n",
+                      time_ms);
+    }
+    return sd_last_write_ok;
+}
+
+void store_flight_event(unsigned long time_ms, float altitude_m,
+                        FlightPhase state, const char *action) {
+    // EEPROM is deliberately committed first. SD failure must never prevent
+    // preservation of the event in flash-backed storage.
+    bool eeprom_ok = eeprom_store_flight_event(time_ms, altitude_m, state, action);
+    bool sd_ok = sd_store_flight_event(time_ms, altitude_m, state, action);
+
+    Serial.printf("[EVENT RESULT] EEPROM=%s | SD=%s\n",
+                  eeprom_ok ? "SAVED" : "FAILED",
+                  sd_ok ? "SAVED" : "NOT_SAVED");
 }
 
 // ── Kalman update: Filter B (acceleration, scalar) ───────────────────────────
@@ -768,11 +844,10 @@ void filterA_baro_update(float baro_alt, float R_baro) {
 
     // Joseph form: H = [1,0]
     // (I - K*H) = [[1-K_h, 0],[-K_v, 1]]
-    float IKH_hh = 1.0f - K_h, IKH_hv = 0.0f;
-    float IKH_vh = -K_v,       IKH_vv = 1.0f;
+    float IKH_hh = 1.0f - K_h;
+    float IKH_vh = -K_v;
 
     float tmp_hh = IKH_hh * PA_hh;
-    float tmp_hv = IKH_hh * PA_hv;
     float tmp_vh = IKH_vh * PA_hh + PA_hv;   // IKH_vh*P_hh + IKH_vv*P_hv
     float tmp_vv = IKH_vh * PA_hv + PA_vv;
 
@@ -828,30 +903,9 @@ void setup() {
     );
     Serial.printf("OK (address 0x%02X)\n", bmp_addr);
 
-    // SD card
-    Serial.print("[BOOT] SD card init... ");
-    SPI.begin(18, 19, 23, SD_CS_PIN);
-    if (!SD.begin(SD_CS_PIN)) {
-        Serial.println("FAILED! Check wiring/card.");
-        while (1) delay(1000);
-    }
-    Serial.printf("OK (CS=GPIO%d, CLK=18, MISO=19, MOSI=23)\n", SD_CS_PIN);
-
-    // Find unique filename
-    find_next_filename();
-    logFile = SD.open(filename, FILE_WRITE);
-    if (!logFile) {
-        Serial.printf("Cannot open %s\n", filename);
-        while (1) delay(1000);
-    }
-    write_csv_header();
-    Serial.printf("[SD] Logging to: %s\n", filename);
-
-    // Store the new test file association and initial PAD state.
-    eeprom_store_flight_event(0, 0.0f, PHASE_PAD, "INITIALISED / PAD");
-
-    // Display the complete retained history, including this boot and filename.
-    eeprom_print_history();
+    // SD is only a secondary event mirror. Failure here must not stop arming;
+    // EEPROM remains available as the independent primary event recorder.
+    sd_init_event_log();
 
     // Calibration: sample ground pressure and accel bias for PRE_LAUNCH_S
     Serial.printf("[CAL] Calibrating for %.1f s. Keep rocket still and vertical...\n", PRE_LAUNCH_S);
@@ -862,7 +916,6 @@ void setup() {
     unsigned long last_cal_print = 0;
 
     // Pre-fill baro buffer
-    float first_p = bmp.readPressure();
     for (int i = 0; i < BARO_SMOOTH_W; i++) baro_buf[i] = 44330.0f; // placeholder
 
     while (millis() < cal_end) {
@@ -904,8 +957,14 @@ void setup() {
     Serial.printf("[READY] Apogee gated: phase=COAST, altitude>%.1f m, confirm=%d samples.\n",
                   MIN_APOGEE_ALT_M, APOGEE_CONFIRM);
 
-    boot_ms  = millis();
+    // This is the arming reference. All flight-event timestamps are elapsed
+    // milliseconds from this point because the hardware has no RTC/GPS clock.
+    arm_ms   = millis();
     last_us  = micros();
+    store_flight_event(0, 0.0f, PHASE_PAD, "AVIONICS ARMED");
+
+    // Show the retained ring-buffer history, now including this arming event.
+    eeprom_print_history();
 }
 
 // ── loop() ───────────────────────────────────────────────────────────────────
@@ -915,7 +974,7 @@ void loop() {
     last_us               = now_us;
     if (dt <= 0 || dt > 0.5f) dt = 0.01f;  // guard
 
-    unsigned long t_ms = millis() - boot_ms;
+    unsigned long t_ms = millis() - arm_ms;
 
     // ── Read BMP280 ─────────────────────────────────────────────────────────
     float pres_pa  = bmp.readPressure();
@@ -936,13 +995,21 @@ void loop() {
     FlightPhase prev_phase = phase;
     switch (phase) {
         case PHASE_PAD:
-            if (net_accel > BOOST_THRESH)   phase = PHASE_BOOST;
+            if (net_accel > BOOST_THRESH) {
+                launch_confirm_count++;
+                if (launch_confirm_count >= LAUNCH_CONFIRM) {
+                    phase = PHASE_BOOST;
+                }
+            } else {
+                launch_confirm_count = 0;
+            }
             break; 
         case PHASE_BOOST:
             if (net_accel < COAST_THRESH)   phase = PHASE_COAST;
             break;
         case PHASE_COAST:
-            if (xA_v < DESCENT_THRESH)      phase = PHASE_DESCENT;
+            // Remain in COAST until the confirmed zero-crossing detector below
+            // records apogee and changes the state to DESCENT.
             break;
         case PHASE_DESCENT:
             break;
@@ -951,9 +1018,13 @@ void loop() {
         serial_phase_change(prev_phase, phase, t_ms, xA_h, xA_v, net_accel);
 
         char action[24];
-        snprintf(action, sizeof(action), "%s -> %s",
-                 phase_name(prev_phase), phase_name(phase));
-        eeprom_store_flight_event(t_ms, xA_h, phase, action);
+        if (prev_phase == PHASE_PAD && phase == PHASE_BOOST) {
+            snprintf(action, sizeof(action), "LAUNCH DETECTED");
+        } else {
+            snprintf(action, sizeof(action), "%s -> %s",
+                     phase_name(prev_phase), phase_name(phase));
+        }
+        store_flight_event(t_ms, xA_h, phase, action);
     }
 
     // ── Q_A selection ────────────────────────────────────────────────────────
@@ -1006,12 +1077,12 @@ void loop() {
                 apogee_h_m      = xA_h;
                 apogee_t_ms     = t_ms;
                 phase           = PHASE_DESCENT;
-                Serial.printf("\n*** APOGEE DETECTED: %.2f m at %.3f s | phase=%s | confirm=%d samples | rows=%lu ***\n",
+                Serial.printf("\n*** APOGEE DETECTED: %.2f m at %.3f s | phase=%s | confirm=%d samples ***\n",
                               apogee_h_m, apogee_t_ms / 1000.0f, phase_name(phase),
-                              APOGEE_CONFIRM, samples_logged);
-                eeprom_store_flight_event(apogee_t_ms, apogee_h_m,
-                                          PHASE_DESCENT,
-                                          "APOGEE -> DESCENT");
+                              APOGEE_CONFIRM);
+                store_flight_event(apogee_t_ms, apogee_h_m,
+                                   PHASE_DESCENT,
+                                   "APOGEE -> DESCENT");
             }
         } else {
             neg_vel_count = 0;
@@ -1020,52 +1091,11 @@ void loop() {
         neg_vel_count = 0;
     }
 
-    // ── SD logging ───────────────────────────────────────────────────────────
-    // Format: time_ms, baro_alt, pres, temp, ax, ay, az, gx, gy, gz,
-    //         kf_h, kf_v, kf_a, phase, apogee_det, apogee_h, apogee_t
-    char line[256];
-    snprintf(line, sizeof(line),
-        "%lu,"           // time_ms
-        "%.3f,%.2f,%.2f,"   // baro_alt_m, pres_pa, temp_c
-        "%.4f,%.4f,%.4f,"   // imu ax ay az (m/s^2)
-        "%.3f,%.3f,%.3f,"   // imu gx gy gz (dps)
-        "%.4f,%.4f,"        // axial_accel, net_accel
-        "%.3f,%.3f,%.3f,"   // kf h v a
-        "%d,"               // phase
-        "%d,%.3f,%lu",      // apogee_detected, apogee_h_m, apogee_t_ms
-        t_ms,
-        baro_alt, pres_pa, temp_c,
-        imu.ax, imu.ay, imu.az,
-        imu.gx, imu.gy, imu.gz,
-        axial_accel, net_accel,
-        xA_h, xA_v, xB_a,
-        (int)phase,
-        (int)apogee_detected, apogee_h_m, apogee_t_ms
-    );
-    size_t bytes_written = logFile.println(line);
-    sd_write_ok = (bytes_written > 0);
-    samples_logged++;
-    if (!sd_write_ok) {
-        Serial.printf("[SD ERROR] Write failed at t=%.3f s | file=%s\n", t_ms / 1000.0f, filename);
-    }
-
-    // Flush every 50 samples (~0.5 s at 100 Hz) to limit SD write latency
-    static int flush_count = 0;
-    if (++flush_count >= 50) {
-        logFile.flush();
-        flush_count = 0;
-    }
-
     // ── Serial monitor live activity ─────────────────────────────────────────
     if (t_ms - last_serial_telem_ms >= SERIAL_TELEM_MS) {
         last_serial_telem_ms = t_ms;
-        serial_activity(t_ms, baro_alt, pres_pa, temp_c, imu,
+        serial_activity(t_ms, baro_alt, pres_pa, temp_c,
                         axial_accel, net_accel, approx_mach, baro_ok);
-    }
-
-    if (t_ms - last_serial_sd_ms >= SERIAL_SD_MS) {
-        last_serial_sd_ms = t_ms;
-        serial_sd_status(t_ms);
     }
 
     // ── Loop timing: target 100 Hz ────────────────────────────────────────────
