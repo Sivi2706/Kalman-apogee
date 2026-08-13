@@ -1,4 +1,4 @@
-/ ============================================================================
+// ============================================================================
 //  kalman_apogee.cpp
 //  Apogee detection using decoupled dual Kalman filter
 //  Hardware: ESP32 + BMI160 (I2C) + BMP280 (I2C) + MicroSD (SPI)
@@ -25,6 +25,10 @@
 //  Serial Monitor commands (115200 baud, send with Enter/newline):
 //    clr  = clear previous EEPROM records while still on the pad
 //    view = display the EEPROM flight-event records again
+//
+//  Serial output is event-driven. Live 250 ms telemetry is deliberately
+//  disabled so the monitor shows the previous-flight summary, armed status,
+//  important state changes, apogee and errors without constant scrolling.
 //
 //  Event logging (new SD file each power-on + EEPROM ring buffer):
 //    /flight_NNNN.csv
@@ -149,12 +153,6 @@ void led_set_armed() {
     led_pattern_start_ms = millis();
     led_write(BLUE_LED_PIN, BLUE_LED_ACTIVE_HIGH, true);
     led_write(RED_LED_PIN, RED_LED_ACTIVE_HIGH, false);
-    if (previous_launch_data_present) {
-        Serial.println("[LED] RED + BLUE FLASHING: previous launch data retained in EEPROM.");
-        Serial.println("[LED] Type clr and press Enter before launch to clear it.");
-    } else {
-        Serial.println("[LED] BLUE ON: avionics armed and monitoring acceleration.");
-    }
 }
 
 // Nonblocking warning pattern so LED activity never delays the 100 Hz loop.
@@ -217,8 +215,6 @@ void led_halt_with_error(uint8_t code, const char *message) {
 // ── Serial monitor settings ───────────────────────────────────────────────────
 // Open Arduino IDE Serial Monitor / PlatformIO monitor at this baud rate.
 #define SERIAL_BAUD         115200
-static const unsigned long SERIAL_TELEM_MS = 250;   // live telemetry interval
-static const unsigned long SERIAL_CAL_MS   = 250;   // calibration progress interval
 
 // ── EEPROM flight-state event log ───────────────────────────────────────────
 // ESP32 EEPROM is flash-backed. To reduce flash wear, records are written only
@@ -436,32 +432,39 @@ bool eeprom_has_previous_launch_data() {
 
 void eeprom_print_history() {
     Serial.println();
-    Serial.println("================ EEPROM FLIGHT STATE EVENTS =================");
+    Serial.println("================ PREVIOUS FLIGHT DATA =================");
 
     if (!eeprom_ready) {
-        Serial.println("[EEPROM] EEPROM is unavailable.");
-        Serial.println("==============================================================");
+        Serial.println("EEPROM STATUS : UNAVAILABLE");
+        Serial.println("=======================================================");
         Serial.println();
         return;
     }
 
     if (eeprom_header.count == 0) {
-        Serial.println("[EEPROM] No stored flight-state events.");
-        Serial.println("==============================================================");
+        Serial.println("PREVIOUS FLIGHT HISTORY : EMPTY");
+        Serial.println("No stored flight-state events were found.");
+        Serial.println("=======================================================");
         Serial.println();
         return;
     }
 
-    Serial.printf("[EEPROM] Stored events: %u / %u | Unique flight files: %u\n",
+    Serial.printf("Stored events : %u / %u\n",
                   eeprom_header.count,
-                  EEPROM_MAX_RECORDS,
-                  eeprom_count_unique_flights());
-    Serial.println("[EEPROM] Note: one flight file can contain several state events.");
+                  EEPROM_MAX_RECORDS);
+    Serial.printf("Stored flights: %u\n", eeprom_count_unique_flights());
     Serial.println();
 
     uint16_t first = (eeprom_header.count == EEPROM_MAX_RECORDS)
                          ? eeprom_header.write_index
                          : 0;
+
+    // Build a chronological list of unique flight filenames, then print each
+    // flight as its own section. This keeps states belonging to flight_0001,
+    // flight_0002, etc. visually separated.
+    char flight_files[EEPROM_MAX_RECORDS][32];
+    memset(flight_files, 0, sizeof(flight_files));
+    uint16_t flight_count = 0;
 
     for (uint16_t i = 0; i < eeprom_header.count; i++) {
         uint16_t index = (first + i) % EEPROM_MAX_RECORDS;
@@ -469,29 +472,81 @@ void eeprom_print_history() {
         EEPROM.get(eeprom_record_address(index), record);
 
         if (record.checksum != eeprom_record_checksum(record)) {
-            Serial.printf("[EVENT %02u] INVALID RECORD: checksum mismatch\n", i + 1);
             continue;
         }
 
-        const char *state_text =
-            (record.flight_state <= (uint8_t)PHASE_DESCENT)
-                ? phase_name((FlightPhase)record.flight_state)
-                : "UNKNOWN";
+        const char *record_file = record.flight_file[0]
+                                      ? record.flight_file
+                                      : "UNKNOWN";
+        bool already_listed = false;
+        for (uint16_t j = 0; j < flight_count; j++) {
+            if (strncmp(flight_files[j], record_file,
+                        sizeof(flight_files[j])) == 0) {
+                already_listed = true;
+                break;
+            }
+        }
 
-        Serial.printf(
-            "[EVENT %02u] flight_file=%s | time=%lu ms (%.3f s) | "
-            "altitude=%.2f m | state=%s | action=%s\n",
-            i + 1,
-            record.flight_file[0] ? record.flight_file : "UNKNOWN",
-            (unsigned long)record.time_ms,
-            record.time_ms / 1000.0f,
-            record.altitude_m,
-            state_text,
-            record.action[0] ? record.action : "UNSPECIFIED"
-        );
+        if (!already_listed && flight_count < EEPROM_MAX_RECORDS) {
+            snprintf(flight_files[flight_count],
+                     sizeof(flight_files[flight_count]), "%s", record_file);
+            flight_count++;
+        }
     }
 
-    Serial.println("==============================================================");
+    for (uint16_t flight_index = 0; flight_index < flight_count; flight_index++) {
+        unsigned long stored_flight_number = 0;
+        bool numbered_file =
+            sscanf(flight_files[flight_index], "/flight_%lu.csv",
+                   &stored_flight_number) == 1;
+
+        if (numbered_file) {
+            Serial.printf("---------------- FLIGHT %04lu ----------------\n",
+                          stored_flight_number);
+        } else {
+            Serial.printf("--------------- FLIGHT GROUP %u ---------------\n",
+                          flight_index + 1);
+        }
+        Serial.printf("File: %s\n", flight_files[flight_index]);
+
+        uint16_t state_number = 0;
+        for (uint16_t i = 0; i < eeprom_header.count; i++) {
+            uint16_t index = (first + i) % EEPROM_MAX_RECORDS;
+            EepromFlightRecord record;
+            EEPROM.get(eeprom_record_address(index), record);
+
+            if (record.checksum != eeprom_record_checksum(record)) {
+                continue;
+            }
+
+            const char *record_file = record.flight_file[0]
+                                          ? record.flight_file
+                                          : "UNKNOWN";
+            if (strncmp(record_file, flight_files[flight_index],
+                        sizeof(record.flight_file)) != 0) {
+                continue;
+            }
+
+            state_number++;
+            const char *state_text =
+                (record.flight_state <= (uint8_t)PHASE_DESCENT)
+                    ? phase_name((FlightPhase)record.flight_state)
+                    : "UNKNOWN";
+
+            Serial.printf(
+                "  State %u | %7.3f s | %-7s | %8.2f m | %s\n",
+                state_number,
+                record.time_ms / 1000.0f,
+                state_text,
+                record.altitude_m,
+                record.action[0] ? record.action : "UNSPECIFIED"
+            );
+        }
+
+        Serial.println();
+    }
+
+    Serial.println("=======================================================");
     Serial.println();
 }
 
@@ -549,10 +604,6 @@ bool eeprom_store_flight_event(unsigned long time_ms, float altitude_m,
     eeprom_write_header();
 
     if (EEPROM.commit()) {
-        Serial.printf(
-            "[EEPROM] SAVED | file=%s | time=%lu ms | altitude=%.2f m | state=%s | action=%s\n",
-            record.flight_file, time_ms, altitude_m, phase_name(state), record.action
-        );
         return true;
     } else {
         Serial.println("[EEPROM] ERROR: commit failed; event may not be persistent.");
@@ -603,9 +654,6 @@ unsigned long sd_events_written = 0;
 // Timing
 unsigned long last_us     = 0;
 unsigned long arm_ms      = 0;
-
-// Serial activity tracking
-unsigned long last_serial_telem_ms = 0;
 
 // ── BMI160 I2C helpers ────────────────────────────────────────────────────────
 // The active address starts from BMI160_I2C_ADDR but can fall back to the other
@@ -812,6 +860,9 @@ void terminal_execute_command(const char *command) {
             return;
         }
 
+        uint16_t erased_events = eeprom_header.count;
+        uint16_t erased_flights = eeprom_count_unique_flights();
+
         if (!eeprom_reset_log()) {
             Serial.println("[TERMINAL] clr failed: EEPROM commit was unsuccessful.");
             led_set_warning(LED_ERROR_EEPROM);
@@ -828,11 +879,19 @@ void terminal_execute_command(const char *command) {
         );
 
         Serial.println();
-        Serial.println("[TERMINAL] EEPROM previous-flight data cleared.");
-        Serial.printf("[TERMINAL] Current PAD/armed marker: %s\n",
-                      marker_saved ? "SAVED" : "NOT SAVED");
-        Serial.println("[TERMINAL] BLUE steady: armed and monitoring acceleration.");
-        eeprom_print_history();
+        Serial.println("=======================================================");
+        Serial.println("              EEPROM WIPE COMPLETE");
+        Serial.println("=======================================================");
+        Serial.printf("Previous flights erased : %u\n", erased_flights);
+        Serial.printf("Previous events erased  : %u\n", erased_events);
+        Serial.println("PREVIOUS FLIGHT HISTORY : EMPTY");
+        Serial.printf("Current armed marker    : %s (%s)\n",
+                      marker_saved ? "SAVED" : "NOT SAVED", filename);
+        Serial.println("System status           : ARMED");
+        Serial.println("Acceleration detection  : ACTIVE");
+        Serial.println("Blue LED                : STEADY ON");
+        Serial.println("=======================================================");
+        Serial.println();
         return;
     }
 
@@ -883,9 +942,9 @@ void serial_banner() {
     Serial.println("============================================================");
     Serial.println("  Kalman Apogee Detector v6 - ESP32 Serial Monitor");
     Serial.println("============================================================");
-    Serial.printf("Baud: %lu | Loop target: 100 Hz | Telemetry: every %.2f s\n",
-                  (unsigned long)SERIAL_BAUD, SERIAL_TELEM_MS / 1000.0f);
-    Serial.println("EEPROM + SD event logging only; continuous SD sensor logging is disabled.");
+    Serial.printf("Baud: %lu | Sensor loop: 100 Hz\n",
+                  (unsigned long)SERIAL_BAUD);
+    Serial.println("Live telemetry: OFF (important events and errors only)");
     Serial.printf("Axial accelerometer = %s%c axis | net_accel = axial - bias - g\n",
                   axial_axis_sign(), axial_axis_letter());
     Serial.printf("LEDs: RED=GPIO%d (initialising/error code), BLUE=GPIO%d (armed)\n",
@@ -902,19 +961,34 @@ void serial_phase_change(FlightPhase old_phase, FlightPhase new_phase,
                   t_ms / 1000.0f, h, v, a);
 }
 
-void serial_activity(unsigned long t_ms, float baro_alt, float pres_pa, float temp_c,
-                     float axial_accel, float net_accel, float approx_mach,
-                     bool baro_ok) {
-    const char *sd_status = !sd_ready ? "UNAVAILABLE" :
-                            (sd_last_write_ok ? "OK" : "LAST_WRITE_FAILED");
-    Serial.printf("t=%7.3fs | %-7s | h=%8.2f m | v=%8.2f m/s | aKF=%7.2f | axial=%7.2f | net=%7.2f | baro=%8.2f m | P=%9.2f Pa | T=%5.1f C | Mach~%.2f | SD_EVENTS=%lu(%s) | %s%s\n",
-                  t_ms / 1000.0f,
-                  phase_name(phase),
-                  xA_h, xA_v, xB_a, axial_accel, net_accel,
-                  baro_alt, pres_pa, temp_c, approx_mach,
-                  sd_events_written, sd_status,
-                  baro_ok ? "BARO_OK" : "BARO_SKIPPED",
-                  apogee_detected ? " | APOGEE_LOCKED" : "");
+void serial_print_armed_summary() {
+    unsigned long current_flight_number = 0;
+    bool numbered_file = sscanf(filename, "/flight_%lu.csv",
+                                &current_flight_number) == 1;
+
+    Serial.println();
+    Serial.println("=======================================================");
+    Serial.println("                 SYSTEM ARMED");
+    Serial.println("=======================================================");
+    if (numbered_file) {
+        Serial.printf("Current flight          : FLIGHT %04lu\n",
+                      current_flight_number);
+    } else {
+        Serial.printf("Current flight file     : %s\n", filename);
+    }
+    Serial.println("Flight state            : PAD / WAITING FOR LAUNCH");
+    Serial.println("Acceleration detection  : ACTIVE (100 Hz)");
+    if (previous_launch_data_present) {
+        Serial.println("Previous launch data    : DETECTED");
+        Serial.println("LED status              : RED + BLUE FLASHING");
+        Serial.println("Action                  : Type clr to wipe old data");
+    } else {
+        Serial.println("Previous launch data    : NONE");
+        Serial.println("LED status              : BLUE STEADY ON");
+    }
+    Serial.println("Commands                : clr | view");
+    Serial.println("=======================================================");
+    Serial.println();
 }
 
 // ── Pressure → altitude (ISA model) ─────────────────────────────────────────
@@ -1010,9 +1084,6 @@ bool sd_store_flight_event(unsigned long time_ms, float altitude_m,
     sd_last_write_ok = (bytes_written > 0);
     if (sd_last_write_ok) {
         sd_events_written++;
-        Serial.printf("[SD] SAVED | file=%s | time=%lu ms | state=%s | event=%s\n",
-                      filename, time_ms, phase_name(state),
-                      action ? action : "STATE EVENT");
     } else {
         Serial.printf("[SD ERROR] Event write failed at %lu ms; EEPROM copy remains primary.\n",
                       time_ms);
@@ -1028,9 +1099,10 @@ void store_flight_event(unsigned long time_ms, float altitude_m,
     bool eeprom_ok = eeprom_store_flight_event(time_ms, altitude_m, state, action);
     bool sd_ok = sd_store_flight_event(time_ms, altitude_m, state, action);
 
-    Serial.printf("[EVENT RESULT] EEPROM=%s | SD=%s\n",
-                  eeprom_ok ? "SAVED" : "FAILED",
-                  sd_ok ? "SAVED" : "NOT_SAVED");
+    // Successful writes stay quiet to keep the monitor readable. Failures are
+    // still reported by the EEPROM/SD helper functions above.
+    (void)eeprom_ok;
+    (void)sd_ok;
 }
 
 // ── Kalman update: Filter B (acceleration, scalar) ───────────────────────────
@@ -1149,14 +1221,10 @@ void setup() {
         led_set_warning(LED_ERROR_EEPROM);
     } else {
         previous_launch_data_present = eeprom_has_previous_launch_data();
-        Serial.println("[EEPROM] Previous stored flight data:");
         eeprom_print_history();
 
         if (previous_launch_data_present) {
-            Serial.println("[EEPROM WARNING] Previous launch data detected.");
-            Serial.println("[EEPROM WARNING] RED + BLUE will flash after arming until clr is entered.");
-        } else {
-            Serial.println("[EEPROM] No previous BOOST/COAST/DESCENT launch event detected.");
+            Serial.println("NOTICE: Previous launch data is retained.");
         }
     }
 
@@ -1205,7 +1273,6 @@ void setup() {
     int   pres_cnt = 0;
     unsigned long cal_start = millis();
     unsigned long cal_end = cal_start + (unsigned long)(PRE_LAUNCH_S * 1000);
-    unsigned long last_cal_print = 0;
 
     // Pre-fill baro buffer
     for (int i = 0; i < BARO_SMOOTH_W; i++) baro_buf[i] = 44330.0f; // placeholder
@@ -1219,14 +1286,6 @@ void setup() {
         float axial_accel = get_axial_accel(imu);
         accel_sum += axial_accel;
         accel_count++;
-
-        unsigned long now_ms = millis();
-        if (now_ms - last_cal_print >= SERIAL_CAL_MS) {
-            last_cal_print = now_ms;
-            float elapsed_s = (now_ms - cal_start) / 1000.0f;
-            Serial.printf("[CAL] %.2f / %.2f s | samples: pressure=%d, accel=%d\n",
-                          elapsed_s, PRE_LAUNCH_S, pres_cnt, accel_count);
-        }
 
         delay(10);
     }
@@ -1269,6 +1328,7 @@ void setup() {
     // setup() is complete. The next instruction entered is the live 100 Hz
     // acceleration-monitoring loop, so BLUE now provides the armed indication.
     led_set_armed();
+    serial_print_armed_summary();
 }
 
 // ── loop() ───────────────────────────────────────────────────────────────────
@@ -1289,7 +1349,6 @@ void loop() {
 
     // ── Read BMP280 ─────────────────────────────────────────────────────────
     float pres_pa  = bmp.readPressure();
-    float temp_c   = bmp.readTemperature();
     float baro_raw = pressure_to_alt(pres_pa);
     float baro_alt = baro_smooth_push(baro_raw);   // causal 3-sample average
 
@@ -1401,13 +1460,6 @@ void loop() {
         }
     } else if (!apogee_allowed) {
         neg_vel_count = 0;
-    }
-
-    // ── Serial monitor live activity ─────────────────────────────────────────
-    if (t_ms - last_serial_telem_ms >= SERIAL_TELEM_MS) {
-        last_serial_telem_ms = t_ms;
-        serial_activity(t_ms, baro_alt, pres_pa, temp_c,
-                        axial_accel, net_accel, approx_mach, baro_ok);
     }
 
     // ── Loop timing: target 100 Hz ────────────────────────────────────────────
