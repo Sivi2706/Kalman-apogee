@@ -1,4 +1,4 @@
-// ============================================================================
+/ ============================================================================
 //  kalman_apogee.cpp
 //  Apogee detection using decoupled dual Kalman filter
 //  Hardware: ESP32 + BMI160 (I2C) + BMP280 (I2C) + MicroSD (SPI)
@@ -7,6 +7,24 @@
 //    BMI160  SDA→GPIO21  SCL→GPIO22  VCC→3.3V
 //    BMP280  SDA→GPIO21  SCL→GPIO22  VCC→5V
 //    SD      CLK→GPIO18  MISO→GPIO19  MOSI→GPIO23  CS→GPIO13
+//    Red LED GPIO32→series resistor→LED anode; LED cathode→GND
+//    Blue LED GPIO33→series resistor→LED anode; LED cathode→GND
+//
+//  LED indications:
+//    Red solid  = initialising / calibrating
+//    Blue solid = armed and sampling acceleration at 100 Hz
+//    Red + blue flashing together = previous launch data is still in EEPROM;
+//                                  type clr in the Serial Monitor before launch
+//    Red blinks = error code (count the flashes between long pauses)
+//      1 = EEPROM unavailable (nonfatal; system can still arm)
+//      2 = BMI160 initialisation failed (fatal)
+//      3 = BMP280 initialisation failed (fatal)
+//      4 = SD unavailable/write failed (nonfatal; EEPROM remains primary)
+//      5 = calibration data invalid (fatal)
+//
+//  Serial Monitor commands (115200 baud, send with Enter/newline):
+//    clr  = clear previous EEPROM records while still on the pad
+//    view = display the EEPROM flight-event records again
 //
 //  Event logging (new SD file each power-on + EEPROM ring buffer):
 //    /flight_NNNN.csv
@@ -42,6 +60,7 @@
 #include <SPI.h>
 #include <Adafruit_BMP280.h>
 #include <EEPROM.h>
+#include <cmath>
 
 // ── BMI160 via I2C direct register access ───────────────────────────────────
 // Default I2C address:
@@ -64,6 +83,136 @@
 #define SD_CS_PIN           13
 #define I2C_SDA             21
 #define I2C_SCL             22
+
+// LED pins can be overridden from PlatformIO build_flags if required:
+//   -D RED_LED_PIN=32 -D BLUE_LED_PIN=33
+#ifndef RED_LED_PIN
+#define RED_LED_PIN         32
+#endif
+
+#ifndef BLUE_LED_PIN
+#define BLUE_LED_PIN        33
+#endif
+
+// Set either value to 0 if an LED is wired active-low instead of active-high.
+#ifndef RED_LED_ACTIVE_HIGH
+#define RED_LED_ACTIVE_HIGH 1
+#endif
+
+#ifndef BLUE_LED_ACTIVE_HIGH
+#define BLUE_LED_ACTIVE_HIGH 1
+#endif
+
+// ── Status/error LED codes ──────────────────────────────────────────────────
+enum LedErrorCode : uint8_t {
+    LED_ERROR_NONE        = 0,
+    LED_ERROR_EEPROM      = 1,
+    LED_ERROR_BMI160      = 2,
+    LED_ERROR_BMP280      = 3,
+    LED_ERROR_SD          = 4,
+    LED_ERROR_CALIBRATION = 5
+};
+
+static const unsigned long LED_PULSE_ON_MS   = 200;
+static const unsigned long LED_PULSE_OFF_MS  = 200;
+static const unsigned long LED_GROUP_GAP_MS  = 1200;
+static const unsigned long OLD_FLIGHT_FLASH_MS = 400;
+
+uint8_t led_warning_code = LED_ERROR_NONE;
+bool    avionics_armed   = false;
+bool    previous_launch_data_present = false;
+bool    current_launch_started = false;
+unsigned long led_pattern_start_ms = 0;
+
+void led_write(uint8_t pin, bool active_high, bool on) {
+    digitalWrite(pin, (on == active_high) ? HIGH : LOW);
+}
+
+void led_begin_initialising() {
+    pinMode(RED_LED_PIN, OUTPUT);
+    pinMode(BLUE_LED_PIN, OUTPUT);
+    led_write(RED_LED_PIN, RED_LED_ACTIVE_HIGH, true);
+    led_write(BLUE_LED_PIN, BLUE_LED_ACTIVE_HIGH, false);
+}
+
+// Retain the first nonfatal warning so its blink code remains unambiguous.
+void led_set_warning(uint8_t code) {
+    if (code == LED_ERROR_NONE || led_warning_code != LED_ERROR_NONE) return;
+    led_warning_code = code;
+    led_pattern_start_ms = millis();
+    Serial.printf("[LED] Red warning pattern set to error code %u.\n", code);
+}
+
+// Called only after setup/calibration is complete and loop() is ready to start.
+void led_set_armed() {
+    avionics_armed = true;
+    led_pattern_start_ms = millis();
+    led_write(BLUE_LED_PIN, BLUE_LED_ACTIVE_HIGH, true);
+    led_write(RED_LED_PIN, RED_LED_ACTIVE_HIGH, false);
+    if (previous_launch_data_present) {
+        Serial.println("[LED] RED + BLUE FLASHING: previous launch data retained in EEPROM.");
+        Serial.println("[LED] Type clr and press Enter before launch to clear it.");
+    } else {
+        Serial.println("[LED] BLUE ON: avionics armed and monitoring acceleration.");
+    }
+}
+
+// Nonblocking warning pattern so LED activity never delays the 100 Hz loop.
+void led_update() {
+    if (!avionics_armed) {
+        led_write(RED_LED_PIN, RED_LED_ACTIVE_HIGH, true);
+        led_write(BLUE_LED_PIN, BLUE_LED_ACTIVE_HIGH, false);
+        return;
+    }
+
+    // A valid BOOST/COAST/DESCENT event from an earlier power cycle is treated
+    // as retained launch data. Flash both LEDs together until clr is accepted
+    // or until the current launch begins. This pattern has priority over the
+    // normal armed and nonfatal-warning patterns while still on the pad.
+    if (previous_launch_data_present && !current_launch_started) {
+        bool flash_on = ((millis() - led_pattern_start_ms) /
+                         OLD_FLIGHT_FLASH_MS) % 2UL == 0UL;
+        led_write(RED_LED_PIN, RED_LED_ACTIVE_HIGH, flash_on);
+        led_write(BLUE_LED_PIN, BLUE_LED_ACTIVE_HIGH, flash_on);
+        return;
+    }
+
+    led_write(BLUE_LED_PIN, BLUE_LED_ACTIVE_HIGH, true);
+
+    if (led_warning_code == LED_ERROR_NONE) {
+        led_write(RED_LED_PIN, RED_LED_ACTIVE_HIGH, false);
+        return;
+    }
+
+    const unsigned long pulse_pair_ms = LED_PULSE_ON_MS + LED_PULSE_OFF_MS;
+    const unsigned long pulses_ms = (unsigned long)led_warning_code * pulse_pair_ms;
+    const unsigned long group_ms = pulses_ms + LED_GROUP_GAP_MS;
+    unsigned long position_ms = (millis() - led_pattern_start_ms) % group_ms;
+
+    bool red_on = false;
+    if (position_ms < pulses_ms) {
+        red_on = (position_ms % pulse_pair_ms) < LED_PULSE_ON_MS;
+    }
+    led_write(RED_LED_PIN, RED_LED_ACTIVE_HIGH, red_on);
+}
+
+// Fatal sensor/calibration faults cannot safely enter the flight loop.
+// Blink the code forever; delay() yields to the ESP32 watchdog.
+void led_halt_with_error(uint8_t code, const char *message) {
+    avionics_armed = false;
+    led_write(BLUE_LED_PIN, BLUE_LED_ACTIVE_HIGH, false);
+    Serial.printf("[FATAL] %s | RED LED error code %u\n", message, code);
+
+    while (true) {
+        for (uint8_t flash = 0; flash < code; flash++) {
+            led_write(RED_LED_PIN, RED_LED_ACTIVE_HIGH, true);
+            delay(LED_PULSE_ON_MS);
+            led_write(RED_LED_PIN, RED_LED_ACTIVE_HIGH, false);
+            delay(LED_PULSE_OFF_MS);
+        }
+        delay(LED_GROUP_GAP_MS);
+    }
+}
 
 // ── Serial monitor settings ───────────────────────────────────────────────────
 // Open Arduino IDE Serial Monitor / PlatformIO monitor at this baud rate.
@@ -202,7 +351,7 @@ void eeprom_write_header() {
     EEPROM.put(0, eeprom_header);
 }
 
-void eeprom_reset_log() {
+bool eeprom_reset_log() {
     memset(&eeprom_header, 0, sizeof(eeprom_header));
     eeprom_header.magic       = EEPROM_LOG_MAGIC;
     eeprom_header.version     = EEPROM_LOG_VERSION;
@@ -211,7 +360,7 @@ void eeprom_reset_log() {
     eeprom_header.write_index = 0;
     eeprom_header.count       = 0;
     eeprom_write_header();
-    EEPROM.commit();
+    return EEPROM.commit();
 }
 
 uint16_t eeprom_count_unique_flights() {
@@ -254,6 +403,35 @@ uint16_t eeprom_count_unique_flights() {
     }
 
     return unique_count;
+}
+
+// True only when EEPROM contains a valid event proving a previous launch.
+// PAD/armed records by themselves do not trigger the two-LED warning.
+bool eeprom_has_previous_launch_data() {
+    if (!eeprom_ready || eeprom_header.count == 0) {
+        return false;
+    }
+
+    uint16_t first = (eeprom_header.count == EEPROM_MAX_RECORDS)
+                         ? eeprom_header.write_index
+                         : 0;
+
+    for (uint16_t i = 0; i < eeprom_header.count; i++) {
+        uint16_t index = (first + i) % EEPROM_MAX_RECORDS;
+        EepromFlightRecord record;
+        EEPROM.get(eeprom_record_address(index), record);
+
+        if (record.checksum != eeprom_record_checksum(record)) {
+            continue;
+        }
+
+        if (record.flight_state >= (uint8_t)PHASE_BOOST &&
+            record.flight_state <= (uint8_t)PHASE_DESCENT) {
+            return true;
+        }
+    }
+
+    return false;
 }
 
 void eeprom_print_history() {
@@ -330,7 +508,11 @@ void eeprom_init_and_print_history() {
     EEPROM.get(0, eeprom_header);
     if (!eeprom_header_valid(eeprom_header)) {
         Serial.println("no valid log found; creating a new log.");
-        eeprom_reset_log();
+        if (!eeprom_reset_log()) {
+            Serial.println("[EEPROM] ERROR: could not create the EEPROM log.");
+            eeprom_ready = false;
+            return;
+        }
     } else {
         Serial.printf("OK (%u stored event%s).\n",
                       eeprom_header.count,
@@ -613,6 +795,89 @@ const char* axial_axis_sign() {
 }
 
 // ── Serial monitor helpers ───────────────────────────────────────────────────
+static char serial_command_buffer[16] = {0};
+static uint8_t serial_command_length = 0;
+
+void terminal_execute_command(const char *command) {
+    if (strcmp(command, "clr") == 0) {
+        if (!eeprom_ready) {
+            Serial.println("[TERMINAL] clr failed: EEPROM is unavailable.");
+            return;
+        }
+
+        // Do not erase safety-critical evidence after launch detection starts.
+        if (phase != PHASE_PAD || current_launch_started ||
+            launch_confirm_count > 0) {
+            Serial.println("[TERMINAL] clr rejected: launch detection has started.");
+            return;
+        }
+
+        if (!eeprom_reset_log()) {
+            Serial.println("[TERMINAL] clr failed: EEPROM commit was unsuccessful.");
+            led_set_warning(LED_ERROR_EEPROM);
+            return;
+        }
+        previous_launch_data_present = false;
+        led_pattern_start_ms = millis();
+
+        // Retain one marker for the active session. All records belonging to
+        // previous launches have been removed, so this PAD record will not
+        // trigger the previous-launch LED warning on the next power cycle.
+        bool marker_saved = eeprom_store_flight_event(
+            millis() - arm_ms, xA_h, PHASE_PAD, "EEPROM CLR / ARMED"
+        );
+
+        Serial.println();
+        Serial.println("[TERMINAL] EEPROM previous-flight data cleared.");
+        Serial.printf("[TERMINAL] Current PAD/armed marker: %s\n",
+                      marker_saved ? "SAVED" : "NOT SAVED");
+        Serial.println("[TERMINAL] BLUE steady: armed and monitoring acceleration.");
+        eeprom_print_history();
+        return;
+    }
+
+    if (strcmp(command, "view") == 0) {
+        eeprom_print_history();
+        return;
+    }
+
+    Serial.printf("[TERMINAL] Unknown command: %s\n", command);
+    Serial.println("[TERMINAL] Available commands: clr, view");
+}
+
+void terminal_poll_commands() {
+    while (Serial.available() > 0) {
+        char incoming = (char)Serial.read();
+
+        if (incoming == '\r' || incoming == '\n') {
+            if (serial_command_length > 0) {
+                serial_command_buffer[serial_command_length] = '\0';
+                terminal_execute_command(serial_command_buffer);
+                serial_command_length = 0;
+                serial_command_buffer[0] = '\0';
+            }
+            continue;
+        }
+
+        // Accept upper- or lower-case commands without using dynamic Strings.
+        if (incoming >= 'A' && incoming <= 'Z') {
+            incoming = (char)(incoming - 'A' + 'a');
+        }
+
+        if (incoming == ' ' || incoming == '\t') {
+            continue;
+        }
+
+        if (serial_command_length < sizeof(serial_command_buffer) - 1) {
+            serial_command_buffer[serial_command_length++] = incoming;
+        } else {
+            serial_command_length = 0;
+            serial_command_buffer[0] = '\0';
+            Serial.println("[TERMINAL] Command too long. Available: clr, view");
+        }
+    }
+}
+
 void serial_banner() {
     Serial.println();
     Serial.println("============================================================");
@@ -623,6 +888,10 @@ void serial_banner() {
     Serial.println("EEPROM + SD event logging only; continuous SD sensor logging is disabled.");
     Serial.printf("Axial accelerometer = %s%c axis | net_accel = axial - bias - g\n",
                   axial_axis_sign(), axial_axis_letter());
+    Serial.printf("LEDs: RED=GPIO%d (initialising/error code), BLUE=GPIO%d (armed)\n",
+                  RED_LED_PIN, BLUE_LED_PIN);
+    Serial.println("Red codes: 1=EEPROM, 2=BMI160, 3=BMP280, 4=SD, 5=calibration.");
+    Serial.println("Terminal commands: clr=clear previous EEPROM data, view=show EEPROM data.");
     Serial.println();
 }
 
@@ -679,6 +948,7 @@ bool sd_init_event_log() {
         sd_ready = false;
         sd_last_write_ok = false;
         Serial.println("FAILED; continuing with EEPROM event logging.");
+        led_set_warning(LED_ERROR_SD);
         return false;
     }
 
@@ -688,6 +958,7 @@ bool sd_init_event_log() {
         sd_ready = false;
         sd_last_write_ok = false;
         Serial.printf("cannot create %s; continuing with EEPROM event logging.\n", filename);
+        led_set_warning(LED_ERROR_SD);
         return false;
     }
 
@@ -703,6 +974,7 @@ bool sd_init_event_log() {
         Serial.printf("OK; event file=%s (opened only for individual events).\n", filename);
     } else {
         Serial.printf("header write failed for %s; continuing with EEPROM event logging.\n", filename);
+        led_set_warning(LED_ERROR_SD);
     }
     return sd_ready;
 }
@@ -711,6 +983,7 @@ bool sd_store_flight_event(unsigned long time_ms, float altitude_m,
                            FlightPhase state, const char *action) {
     if (!sd_ready) {
         Serial.println("[SD] Event not mirrored because SD is unavailable.");
+        led_set_warning(LED_ERROR_SD);
         return false;
     }
 
@@ -718,6 +991,7 @@ bool sd_store_flight_event(unsigned long time_ms, float altitude_m,
     if (!event_file) {
         sd_last_write_ok = false;
         Serial.printf("[SD ERROR] Cannot reopen %s for event append.\n", filename);
+        led_set_warning(LED_ERROR_SD);
         return false;
     }
 
@@ -742,6 +1016,7 @@ bool sd_store_flight_event(unsigned long time_ms, float altitude_m,
     } else {
         Serial.printf("[SD ERROR] Event write failed at %lu ms; EEPROM copy remains primary.\n",
                       time_ms);
+        led_set_warning(LED_ERROR_SD);
     }
     return sd_last_write_ok;
 }
@@ -861,12 +1136,29 @@ void filterA_baro_update(float baro_alt, float R_baro) {
 
 // ── setup() ──────────────────────────────────────────────────────────────────
 void setup() {
+    // Assert the initialising indication immediately at power-on.
+    led_begin_initialising();
+
     Serial.begin(SERIAL_BAUD);
     delay(500);
     serial_banner();
 
     // Display events retained from earlier flight tests before sensor startup.
     eeprom_init_and_print_history();
+    if (!eeprom_ready) {
+        led_set_warning(LED_ERROR_EEPROM);
+    } else {
+        previous_launch_data_present = eeprom_has_previous_launch_data();
+        Serial.println("[EEPROM] Previous stored flight data:");
+        eeprom_print_history();
+
+        if (previous_launch_data_present) {
+            Serial.println("[EEPROM WARNING] Previous launch data detected.");
+            Serial.println("[EEPROM WARNING] RED + BLUE will flash after arming until clr is entered.");
+        } else {
+            Serial.println("[EEPROM] No previous BOOST/COAST/DESCENT launch event detected.");
+        }
+    }
 
     Serial.println("[BOOT] Initialising I2C bus...");
 
@@ -880,7 +1172,7 @@ void setup() {
     Serial.println("[BOOT] BMI160 init...");
     if (!bmi160_init()) {
         Serial.println("[BOOT] BMI160 FAILED! Check SDA/SCL, 3.3V power, GND, and SDO/SDIO address strap.");
-        while (1) delay(1000);
+        led_halt_with_error(LED_ERROR_BMI160, "BMI160 initialisation failed");
     }
     Serial.printf("[BOOT] BMI160 OK (chip ID 0x%02X, active address 0x%02X)\n", bmi160_read_byte(0x00), bmi160_addr);
 
@@ -891,7 +1183,7 @@ void setup() {
         bmp_addr = 0x77;
         if (!bmp.begin(0x77)) {
             Serial.println("FAILED! Check wiring / SDO address.");
-            while (1) delay(1000);
+            led_halt_with_error(LED_ERROR_BMP280, "BMP280 initialisation failed");
         }
     }
     bmp.setSampling(
@@ -939,10 +1231,21 @@ void setup() {
         delay(10);
     }
 
+    if (pres_cnt <= 0 || accel_count <= 0 ||
+        !std::isfinite(pres_sum) || !std::isfinite(accel_sum)) {
+        led_halt_with_error(LED_ERROR_CALIBRATION, "invalid calibration samples");
+    }
+
     ground_pressure_pa = pres_sum / pres_cnt;
     ground_alt_m       = 0.0f;  // reference is ground
 
     float mean_axial = accel_sum / accel_count;
+    if (!std::isfinite(ground_pressure_pa) ||
+        ground_pressure_pa < 30000.0f || ground_pressure_pa > 120000.0f ||
+        !std::isfinite(mean_axial)) {
+        led_halt_with_error(LED_ERROR_CALIBRATION, "calibration values outside valid range");
+    }
+
     accel_bias_axial = mean_axial - G;   // axial should read +G at rest when rocket points up
     bias_ready = true;
 
@@ -963,12 +1266,20 @@ void setup() {
     last_us  = micros();
     store_flight_event(0, 0.0f, PHASE_PAD, "AVIONICS ARMED");
 
-    // Show the retained ring-buffer history, now including this arming event.
-    eeprom_print_history();
+    // setup() is complete. The next instruction entered is the live 100 Hz
+    // acceleration-monitoring loop, so BLUE now provides the armed indication.
+    led_set_armed();
 }
 
 // ── loop() ───────────────────────────────────────────────────────────────────
 void loop() {
+    // Maintain the LED state machine without blocking sensor/filter timing.
+    led_update();
+
+    // Serial commands are parsed without dynamic String allocation. EEPROM
+    // clearing is accepted only while the system remains safely on the pad.
+    terminal_poll_commands();
+
     unsigned long now_us  = micros();
     float dt              = (now_us - last_us) * 1e-6f;
     last_us               = now_us;
@@ -1019,6 +1330,7 @@ void loop() {
 
         char action[24];
         if (prev_phase == PHASE_PAD && phase == PHASE_BOOST) {
+            current_launch_started = true;
             snprintf(action, sizeof(action), "LAUNCH DETECTED");
         } else {
             snprintf(action, sizeof(action), "%s -> %s",
